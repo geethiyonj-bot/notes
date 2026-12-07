@@ -1,47 +1,45 @@
 
-import crypto from "crypto";
-import path from "path";
+import crypto from "node:crypto";
+import path from "node:path";
 import { supabaseAdmin, json } from "../lib/supabase.js";
+import { requireAdmin } from "../lib/require-admin.js";
 
 const MAX_SIZE = 30 * 1024 * 1024;
 const BUCKET = process.env.SUPABASE_BUCKET || "academic-pdfs";
 
 const MIME_TYPES = {
   pdf: "application/pdf",
-  ppt: "application/vnd.ms-powerpoint",
-  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-  doc: "application/msword",
   docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  xls: "application/vnd.ms-excel",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
   xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   csv: "text/csv",
   txt: "text/plain",
-  jpg: "image/jpeg",
-  jpeg: "image/jpeg",
-  png: "image/png",
-  webp: "image/webp",
-  rtf: "application/rtf",
-  odt: "application/vnd.oasis.opendocument.text",
-  ods: "application/vnd.oasis.opendocument.spreadsheet",
-  odp: "application/vnd.oasis.opendocument.presentation"
+  rtf: "application/rtf"
 };
+
+const DEPARTMENTS = [
+  "CSE", "IT", "AI & DS", "AI & ML",
+  "ECE", "EEE", "Mechanical", "Civil"
+];
+
+const RESOURCE_TYPES = [
+  "CIE question papers",
+  "Semester question papers",
+  "Lab practical questions",
+  "Lab manuals",
+  "Study materials"
+];
 
 export default async function handler(req, res) {
   if (req.method !== "POST") {
+    res.setHeader("Allow", "POST");
     return json(res, 405, { error: "Method not allowed." });
   }
 
   try {
-    const adminKey = req.headers["x-admin-key"];
-
-    if (
-      !process.env.ADMIN_API_KEY ||
-      adminKey !== process.env.ADMIN_API_KEY
-    ) {
-      return json(res, 401, {
-        error: "Admin authentication failed."
-      });
-    }
+    // Only registered administrators can create upload permissions.
+    const auth = await requireAdmin(req, res);
+    if (!auth) return;
 
     const {
       filename,
@@ -57,27 +55,78 @@ export default async function handler(req, res) {
     } = req.body || {};
 
     if (
-      !filename ||
-      !title ||
-      !department ||
-      !year ||
-      !semester ||
-      !subject ||
-      size === undefined
+      typeof filename !== "string" ||
+      typeof title !== "string" ||
+      typeof subject !== "string" ||
+      !filename.trim() ||
+      !title.trim() ||
+      !subject.trim()
     ) {
       return json(res, 400, {
-        error: "Please provide the file and all required academic details."
+        error: "Filename, title and subject are required."
       });
     }
 
     if (
-      !Number.isFinite(Number(size)) ||
-      Number(size) <= 0 ||
-      Number(size) > MAX_SIZE
+      filename.length > 200 ||
+      title.trim().length > 200 ||
+      subject.trim().length > 150 ||
+      String(subjectCode || "").length > 50
+    ) {
+      return json(res, 400, {
+        error: "One or more fields are too long."
+      });
+    }
+
+    const fileSize = Number(size);
+
+    // This is an early check only. The finalize API must verify
+    // the actual downloaded file size independently.
+    if (
+      !Number.isSafeInteger(fileSize) ||
+      fileSize <= 0 ||
+      fileSize > MAX_SIZE
     ) {
       return json(res, 413, {
-        error: "Each file must be between 1 byte and 30 MB."
+        error: "File must be between 1 byte and 30 MB."
       });
+    }
+
+    if (!DEPARTMENTS.includes(department)) {
+      return json(res, 400, { error: "Invalid department." });
+    }
+
+    const academicYear = Number(year);
+    const academicSemester = Number(semester);
+    const academicUnit = unit === "" || unit == null ? null : Number(unit);
+
+    if (
+      !Number.isInteger(academicYear) ||
+      academicYear < 1 ||
+      academicYear > 4
+    ) {
+      return json(res, 400, { error: "Invalid academic year." });
+    }
+
+    if (
+      !Number.isInteger(academicSemester) ||
+      academicSemester < 1 ||
+      academicSemester > 8
+    ) {
+      return json(res, 400, { error: "Invalid semester." });
+    }
+
+    if (
+      academicUnit !== null &&
+      (!Number.isInteger(academicUnit) ||
+        academicUnit < 1 ||
+        academicUnit > 5)
+    ) {
+      return json(res, 400, { error: "Invalid unit." });
+    }
+
+    if (!RESOURCE_TYPES.includes(resourceType)) {
+      return json(res, 400, { error: "Invalid resource type." });
     }
 
     const extension = path.extname(filename).slice(1).toLowerCase();
@@ -85,7 +134,7 @@ export default async function handler(req, res) {
 
     if (!contentType) {
       return json(res, 400, {
-        error: "This file format is not supported."
+        error: "Unsupported file type. Upload PDF, DOCX, PPTX, XLSX, CSV, TXT or RTF."
       });
     }
 
@@ -97,7 +146,12 @@ export default async function handler(req, res) {
       .from(BUCKET)
       .createSignedUploadUrl(storagePath);
 
-    if (error) throw error;
+    if (error || !data?.token) {
+      console.error("Signed upload URL error:", error);
+      return json(res, 500, {
+        error: "Could not prepare the file upload."
+      });
+    }
 
     return json(res, 200, {
       success: true,
@@ -106,12 +160,10 @@ export default async function handler(req, res) {
       token: data.token,
       contentType
     });
-
   } catch (error) {
-    console.error("Admin signed upload error:", error);
-
+    console.error("Admin upload error:", error);
     return json(res, 500, {
-      error: error.message || "Could not create secure upload link."
+      error: "Could not prepare the academic file upload."
     });
   }
 }
