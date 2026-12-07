@@ -550,58 +550,322 @@ function AdSlot({ slot, label }) {
   );
 }
 
+
 function AuthModal({ onClose, onSuccess }) {
+  const [mode, setMode] = useState("login");
   const [email, setEmail] = useState("");
-  const [otp, setOtp] = useState("");
-  const [sent, setSent] = useState(false);
+  const [password, setPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [captchaToken, setCaptchaToken] = useState("");
+  const [captchaVersion, setCaptchaVersion] = useState(0);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
+
+  const siteKey = import.meta.env.VITE_TURNSTILE_SITE_KEY;
+
+  function resetCaptcha() {
+    setCaptchaToken("");
+    setCaptchaVersion((v) => v + 1);
+  }
+
   async function submit(e) {
     e.preventDefault();
+
     if (!supabase) {
-      setMessage("Authentication is not configured. Add the Supabase public environment variables in Vercel.");
+      setMessage("Supabase authentication is not configured.");
       return;
     }
+
+    if (!siteKey) {
+      setMessage("CAPTCHA Site Key is missing. Check Vercel environment variables.");
+      return;
+    }
+
+    if (!captchaToken) {
+      setMessage("Please complete the CAPTCHA verification first.");
+      return;
+    }
+
+    if (mode !== "forgot" && password.length < 6 && mode !== "reset") {
+      setMessage("Password must contain at least 6 characters.");
+      return;
+    }
+
+    if (mode === "register" && password !== confirmPassword) {
+      setMessage("Passwords do not match.");
+      return;
+    }
+
+    if (mode === "reset" && password !== confirmPassword) {
+      setMessage("New passwords do not match.");
+      return;
+    }
+
     setBusy(true);
     setMessage("");
+
     try {
-      if (!sent) {
-        const { error } = await supabase.auth.signInWithOtp({ email: email.trim(), options: { shouldCreateUser: true } });
-        if (error) throw error;
-        setSent(true);
-        setMessage("A sign-in code has been sent to your email. Check your inbox and spam folder.");
-      } else {
-        const { error } = await supabase.auth.verifyOtp({ email: email.trim(), token: otp.trim(), type: "email" });
-        if (error) throw error;
+      let result;
+
+      if (mode === "login") {
+        result = await supabase.auth.signInWithPassword(
+          {
+            email: email.trim(),
+            password
+          },
+          {
+            captchaToken
+          }
+        );
+
+        if (result.error) throw result.error;
+
         onSuccess();
+        return;
+      }
+
+      if (mode === "register") {
+        result = await supabase.auth.signUp({
+          email: email.trim(),
+          password,
+          options: {
+            captchaToken,
+            emailRedirectTo: window.location.origin
+          }
+        });
+
+        if (result.error) throw result.error;
+
+        setMessage(
+          "Registration successful! Please check your email and click the verification link before signing in."
+        );
+
+        setMode("login");
+        setPassword("");
+        setConfirmPassword("");
+        return;
+      }
+
+      if (mode === "forgot") {
+        result = await supabase.auth.resetPasswordForEmail(
+          email.trim(),
+          {
+            redirectTo: window.location.origin,
+            captchaToken
+          }
+        );
+
+        if (result.error) throw result.error;
+
+        setMessage(
+          "Password reset email sent. Open the email and click the reset link. Then return here to set your new password."
+        );
+
+        return;
+      }
+
+      if (mode === "reset") {
+        result = await supabase.auth.updateUser({
+          password
+        });
+
+        if (result.error) throw result.error;
+
+        setMessage("Your password has been changed successfully. Please sign in.");
+
+        setMode("login");
+        setPassword("");
+        setConfirmPassword("");
+        return;
       }
     } catch (err) {
-      setMessage(err.message || "Could not sign in.");
+      setMessage(err.message || "Something went wrong. Please try again.");
     } finally {
       setBusy(false);
+      resetCaptcha();
     }
   }
+
   return (
     <div className="backdrop" onMouseDown={onClose}>
-      <div className="modal auth-modal" onMouseDown={(e) => e.stopPropagation()}>
-        <button className="close" onClick={onClose}><X /></button>
-        <div className="eyebrow dark">STUDENT ACCOUNT</div>
-        <h2>{sent ? "Enter your email code" : "Sign in to VIMAL Hub"}</h2>
-        <p>Use your email to save your free daily search allowance and activate your monthly pass securely.</p>
+      <div
+        className="modal auth-modal"
+        onMouseDown={(e) => e.stopPropagation()}
+      >
+        <button className="close" onClick={onClose} type="button">
+          <X />
+        </button>
+
+        <div className="eyebrow dark">VIMAL HUB • STUDENT ACCOUNT</div>
+
+        <h2>
+          {mode === "login" && "Welcome Back"}
+          {mode === "register" && "Create Student Account"}
+          {mode === "forgot" && "Forgot Password?"}
+          {mode === "reset" && "Set New Password"}
+        </h2>
+
+        <p>
+          {mode === "login" && "Sign in to access your academic resources."}
+          {mode === "register" && "Register with your college email address."}
+          {mode === "forgot" && "We will send a password reset link to your email."}
+          {mode === "reset" && "Enter your new password below."}
+        </p>
+
         <form onSubmit={submit}>
-          <label>Email address
-            <input type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)}
-              required disabled={sent} placeholder="you@example.com" />
-          </label>
-          {sent && <label>6-digit verification code
-            <input inputMode="numeric" autoComplete="one-time-code" value={otp}
-              onChange={(e) => setOtp(e.target.value)} required maxLength={8} placeholder="Enter code from email" />
-          </label>}
-          <button className="searchbtn full" disabled={busy}>
-            {busy ? "Please wait…" : sent ? "Verify & sign in" : "Send sign-in code"}
+          {mode !== "reset" && (
+            <label>
+              Email address
+              <input
+                type="email"
+                autoComplete="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                required
+                placeholder="you@example.com"
+                disabled={busy}
+              />
+            </label>
+          )}
+
+          {mode !== "forgot" && (
+            <label>
+              {mode === "reset" ? "New password" : "Password"}
+              <input
+                type="password"
+                autoComplete={
+                  mode === "login" ? "current-password" : "new-password"
+                }
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                required
+                minLength={6}
+                placeholder="At least 6 characters"
+                disabled={busy}
+              />
+            </label>
+          )}
+
+          {(mode === "register" || mode === "reset") && (
+            <label>
+              Confirm password
+              <input
+                type="password"
+                autoComplete="new-password"
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                required
+                minLength={6}
+                placeholder="Enter password again"
+                disabled={busy}
+              />
+            </label>
+          )}
+
+          {mode === "login" && (
+            <button
+              type="button"
+              className="text-button"
+              onClick={() => {
+                setMode("forgot");
+                setMessage("");
+                resetCaptcha();
+              }}
+            >
+              Forgot password?
+            </button>
+          )}
+
+          {mode === "forgot" && (
+            <button
+              type="button"
+              className="text-button"
+              onClick={() => {
+                setMode("reset");
+                setMessage("");
+                resetCaptcha();
+              }}
+            >
+              I have opened the password reset link
+            </button>
+          )}
+
+          {mode === "reset" && (
+            <p className="notice">
+              Open the reset link from your email first. This page needs an active
+              Supabase password recovery session.
+            </p>
+          )}
+
+          <div style={{ margin: "18px 0", display: "flex", justifyContent: "center" }}>
+            {siteKey ? (
+              <Turnstile
+                key={captchaVersion}
+                siteKey={siteKey}
+                onSuccess={(token) => setCaptchaToken(token)}
+                onExpire={() => setCaptchaToken("")}
+                onError={() => {
+                  setCaptchaToken("");
+                  setMessage("CAPTCHA could not load. Please refresh and try again.");
+                }}
+              />
+            ) : (
+              <div className="notice">
+                CAPTCHA Site Key is not configured.
+              </div>
+            )}
+          </div>
+
+          <button
+            className="searchbtn full"
+            type="submit"
+            disabled={busy || !captchaToken || !siteKey}
+          >
+            {busy
+              ? "Please wait..."
+              : mode === "login"
+              ? "Sign In"
+              : mode === "register"
+              ? "Create Account"
+              : mode === "forgot"
+              ? "Send Reset Link"
+              : "Update Password"}
           </button>
+
           {message && <div className="notice">{message}</div>}
-          {sent && <button type="button" className="text-button" onClick={() => { setSent(false); setOtp(""); setMessage(""); }}>Change email address</button>}
+
+          {mode === "login" && (
+            <p style={{ textAlign: "center", marginTop: 16 }}>
+              New student?{" "}
+              <button
+                type="button"
+                className="text-button"
+                onClick={() => {
+                  setMode("register");
+                  setMessage("");
+                  resetCaptcha();
+                }}
+              >
+                Create an account
+              </button>
+            </p>
+          )}
+
+          {mode !== "login" && (
+            <button
+              type="button"
+              className="text-button"
+              onClick={() => {
+                setMode("login");
+                setPassword("");
+                setConfirmPassword("");
+                setMessage("");
+                resetCaptcha();
+              }}
+            >
+              Back to Sign In
+            </button>
+          )}
         </form>
       </div>
     </div>
