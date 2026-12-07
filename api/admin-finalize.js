@@ -135,9 +135,8 @@ async function inspectZip(buffer, extension) {
   let totalSize = 0;
 
   for (const entry of entries) {
-    // JSZip's _data field is an internal implementation detail.
-    // This check is only an additional guard; it is not a substitute
-    // for a dedicated malware scanner or a hardened archive parser.
+    // Additional archive-size guard. JSZip's _data is internal and
+    // this is not a replacement for hardened archive parsing/scanning.
     const size = Number(entry._data?.uncompressedSize);
 
     if (
@@ -398,7 +397,8 @@ function validateMetadata(body) {
     subject,
     subjectCode,
     resourceType,
-    storagePath
+    storagePath,
+    ticketId
   } = body;
 
   if (
@@ -406,11 +406,12 @@ function validateMetadata(body) {
     typeof title !== "string" ||
     typeof subject !== "string" ||
     typeof storagePath !== "string" ||
+    typeof ticketId !== "string" ||
     !filename.trim() ||
     !title.trim() ||
     !subject.trim()
   ) {
-    throw new Error("Missing file or academic details.");
+    throw new Error("Missing file, upload ticket or academic details.");
   }
 
   if (
@@ -476,8 +477,14 @@ function validateMetadata(body) {
     throw new Error("Filename and storage extension do not match.");
   }
 
+  // Validate the ticket identifier before using it in a database query.
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(ticketId)) {
+    throw new Error("Invalid upload ticket.");
+  }
+
   return {
     extension,
+    ticketId,
     resourceRecord: {
       title: title.trim(),
       department,
@@ -508,8 +515,7 @@ export default async function handler(req, res) {
   let insertedResourceId = null;
 
   try {
-    // The server verifies login and an approved, unexpired 10-day grant.
-    // Never trust a permission flag sent by the browser.
+    // Verify login and the active 10-day upload permission.
     const auth = await requireUploadAccess(req, res);
     if (!auth) return;
 
@@ -517,9 +523,42 @@ export default async function handler(req, res) {
 
     const {
       extension,
+      ticketId,
       resourceRecord
     } = validateMetadata(req.body || {});
 
+    // Claim the ticket exactly once. The filters bind it to this user,
+    // this exact storage path, an unexpired ticket and an unused ticket.
+    const now = new Date().toISOString();
+
+    const { data: ticket, error: ticketError } = await db
+      .from("upload_file_tickets")
+      .update({
+        consumed_at: now
+      })
+      .eq("id", ticketId)
+      .eq("user_id", auth.user.id)
+      .eq("storage_path", resourceRecord.storage_path)
+      .is("consumed_at", null)
+      .gt("expires_at", now)
+      .select("id")
+      .maybeSingle();
+
+    if (ticketError) {
+      console.error("Upload ticket verification error:", ticketError);
+      return json(res, 500, {
+        error: "Could not verify the upload ticket."
+      });
+    }
+
+    if (!ticket) {
+      return json(res, 403, {
+        error: "Upload ticket is invalid, expired, already used, or does not belong to this account. Please upload the file again."
+      });
+    }
+
+    // Only set cleanupPath after the ticket is successfully claimed.
+    // This prevents a user from making the server delete another file.
     cleanupPath = resourceRecord.storage_path;
 
     const { data: fileData, error: downloadError } = await db.storage
@@ -528,9 +567,7 @@ export default async function handler(req, res) {
 
     if (downloadError || !fileData) {
       console.error("Storage download error:", downloadError);
-      return json(res, 400, {
-        error: "Could not retrieve the uploaded file."
-      });
+      throw new Error("Could not retrieve the uploaded file. Please upload it again.");
     }
 
     const buffer = Buffer.from(await fileData.arrayBuffer());
@@ -597,13 +634,22 @@ export default async function handler(req, res) {
     console.error("Secure finalize/index error:", error);
 
     if (db && insertedResourceId) {
-      const { error: deleteError } = await db
+      const { error: deletePagesError } = await db
+        .from("resource_pages")
+        .delete()
+        .eq("resource_id", insertedResourceId);
+
+      if (deletePagesError) {
+        console.error("Resource page cleanup error:", deletePagesError);
+      }
+
+      const { error: deleteResourceError } = await db
         .from("resources")
         .delete()
         .eq("id", insertedResourceId);
 
-      if (deleteError) {
-        console.error("Resource cleanup error:", deleteError);
+      if (deleteResourceError) {
+        console.error("Resource cleanup error:", deleteResourceError);
       }
     }
 
@@ -625,6 +671,6 @@ export default async function handler(req, res) {
 }
 '''
 
-path = Path("/mnt/data/admin-finalize.js")
-path.write_text(code, encoding="utf-8")
-print(f"Created {path} ({len(code.splitlines())} lines, {path.stat().st_size} bytes)")
+out = Path("/mnt/data/admin-finalize.js")
+out.write_text(code, encoding="utf-8")
+print(f"Created {out} ({len(code.splitlines())} lines, {out.stat().st_size} bytes)")
