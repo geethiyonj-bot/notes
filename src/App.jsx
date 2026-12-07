@@ -554,8 +554,12 @@ function AdSlot({ slot, label }) {
   );
 }
 
-function AuthModal({ onClose, onSuccess }) {
-  const [mode, setMode] = useState("login");
+function AuthModal({ onClose, onSuccess, initialMode = "login" }) {
+  const [mode, setMode] = useState(initialMode);
+
+  useEffect(() => {
+    setMode(initialMode);
+  }, [initialMode]);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
