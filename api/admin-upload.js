@@ -2,7 +2,7 @@
 import crypto from "node:crypto";
 import path from "node:path";
 import { supabaseAdmin, json } from "../lib/supabase.js";
-import { requireAdmin } from "../lib/require-admin.js";
+import { requireUploadAccess } from "../lib/require-upload-access.js";
 
 const MAX_SIZE = 30 * 1024 * 1024;
 const BUCKET = process.env.SUPABASE_BUCKET || "academic-pdfs";
@@ -33,12 +33,14 @@ const RESOURCE_TYPES = [
 export default async function handler(req, res) {
   if (req.method !== "POST") {
     res.setHeader("Allow", "POST");
-    return json(res, 405, { error: "Method not allowed." });
+    return json(res, 405, {
+      error: "Method not allowed."
+    });
   }
 
   try {
-    // Only registered administrators can create upload permissions.
-    const auth = await requireAdmin(req, res);
+    // Only users with currently valid 10-day upload access.
+    const auth = await requireUploadAccess(req, res);
     if (!auth) return;
 
     const {
@@ -80,8 +82,6 @@ export default async function handler(req, res) {
 
     const fileSize = Number(size);
 
-    // This is an early check only. The finalize API must verify
-    // the actual downloaded file size independently.
     if (
       !Number.isSafeInteger(fileSize) ||
       fileSize <= 0 ||
@@ -93,19 +93,24 @@ export default async function handler(req, res) {
     }
 
     if (!DEPARTMENTS.includes(department)) {
-      return json(res, 400, { error: "Invalid department." });
+      return json(res, 400, {
+        error: "Invalid department."
+      });
     }
 
     const academicYear = Number(year);
     const academicSemester = Number(semester);
-    const academicUnit = unit === "" || unit == null ? null : Number(unit);
+    const academicUnit =
+      unit === "" || unit == null ? null : Number(unit);
 
     if (
       !Number.isInteger(academicYear) ||
       academicYear < 1 ||
       academicYear > 4
     ) {
-      return json(res, 400, { error: "Invalid academic year." });
+      return json(res, 400, {
+        error: "Invalid academic year."
+      });
     }
 
     if (
@@ -113,7 +118,9 @@ export default async function handler(req, res) {
       academicSemester < 1 ||
       academicSemester > 8
     ) {
-      return json(res, 400, { error: "Invalid semester." });
+      return json(res, 400, {
+        error: "Invalid semester."
+      });
     }
 
     if (
@@ -122,23 +129,32 @@ export default async function handler(req, res) {
         academicUnit < 1 ||
         academicUnit > 5)
     ) {
-      return json(res, 400, { error: "Invalid unit." });
+      return json(res, 400, {
+        error: "Invalid unit."
+      });
     }
 
     if (!RESOURCE_TYPES.includes(resourceType)) {
-      return json(res, 400, { error: "Invalid resource type." });
+      return json(res, 400, {
+        error: "Invalid resource type."
+      });
     }
 
-    const extension = path.extname(filename).slice(1).toLowerCase();
+    const extension = path.extname(filename)
+      .slice(1)
+      .toLowerCase();
+
     const contentType = MIME_TYPES[extension];
 
     if (!contentType) {
       return json(res, 400, {
-        error: "Unsupported file type. Upload PDF, DOCX, PPTX, XLSX, CSV, TXT or RTF."
+        error:
+          "Unsupported file type. Upload PDF, DOCX, PPTX, XLSX, CSV, TXT or RTF."
       });
     }
 
-    const storagePath = `uploads/${crypto.randomUUID()}.${extension}`;
+    const storagePath =
+      `uploads/${crypto.randomUUID()}.${extension}`;
 
     const db = supabaseAdmin();
 
@@ -148,6 +164,7 @@ export default async function handler(req, res) {
 
     if (error || !data?.token) {
       console.error("Signed upload URL error:", error);
+
       return json(res, 500, {
         error: "Could not prepare the file upload."
       });
@@ -158,10 +175,13 @@ export default async function handler(req, res) {
       bucket: BUCKET,
       storagePath: data.path || storagePath,
       token: data.token,
-      contentType
+      contentType,
+      permissionExpiresAt: auth.uploadAccess.expires_at
     });
+
   } catch (error) {
-    console.error("Admin upload error:", error);
+    console.error("Secure upload preparation error:", error);
+
     return json(res, 500, {
       error: "Could not prepare the academic file upload."
     });
