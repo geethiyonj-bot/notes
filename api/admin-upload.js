@@ -6,6 +6,7 @@ import { requireUploadAccess } from "../lib/require-upload-access.js";
 
 const MAX_SIZE = 30 * 1024 * 1024;
 const BUCKET = process.env.SUPABASE_BUCKET || "academic-pdfs";
+const TICKET_VALIDITY_MINUTES = 30;
 
 const MIME_TYPES = {
   pdf: "application/pdf",
@@ -39,7 +40,7 @@ export default async function handler(req, res) {
   }
 
   try {
-    // Only users with currently valid 10-day upload access.
+    // Verify the user has valid upload permission.
     const auth = await requireUploadAccess(req, res);
     if (!auth) return;
 
@@ -56,6 +57,7 @@ export default async function handler(req, res) {
       resourceType
     } = req.body || {};
 
+    // Validate required fields.
     if (
       typeof filename !== "string" ||
       typeof title !== "string" ||
@@ -80,6 +82,7 @@ export default async function handler(req, res) {
       });
     }
 
+    // Validate file size.
     const fileSize = Number(size);
 
     if (
@@ -92,12 +95,14 @@ export default async function handler(req, res) {
       });
     }
 
+    // Validate department.
     if (!DEPARTMENTS.includes(department)) {
       return json(res, 400, {
         error: "Invalid department."
       });
     }
 
+    // Validate year, semester and unit.
     const academicYear = Number(year);
     const academicSemester = Number(semester);
     const academicUnit =
@@ -125,9 +130,11 @@ export default async function handler(req, res) {
 
     if (
       academicUnit !== null &&
-      (!Number.isInteger(academicUnit) ||
+      (
+        !Number.isInteger(academicUnit) ||
         academicUnit < 1 ||
-        academicUnit > 5)
+        academicUnit > 5
+      )
     ) {
       return json(res, 400, {
         error: "Invalid unit."
@@ -140,6 +147,7 @@ export default async function handler(req, res) {
       });
     }
 
+    // Validate file extension.
     const extension = path.extname(filename)
       .slice(1)
       .toLowerCase();
@@ -153,11 +161,13 @@ export default async function handler(req, res) {
       });
     }
 
+    // Generate a unique storage path.
     const storagePath =
       `uploads/${crypto.randomUUID()}.${extension}`;
 
     const db = supabaseAdmin();
 
+    // Create a signed upload URL.
     const { data, error } = await db.storage
       .from(BUCKET)
       .createSignedUploadUrl(storagePath);
@@ -170,12 +180,39 @@ export default async function handler(req, res) {
       });
     }
 
+    // Create a private ownership ticket.
+    // This connects the uploaded file to the authenticated user.
+    const ticketExpiresAt = new Date(
+      Date.now() + TICKET_VALIDITY_MINUTES * 60 * 1000
+    ).toISOString();
+
+    const { data: ticket, error: ticketError } = await db
+      .from("upload_file_tickets")
+      .insert({
+        user_id: auth.user.id,
+        storage_path: storagePath,
+        expires_at: ticketExpiresAt
+      })
+      .select("id")
+      .single();
+
+    if (ticketError || !ticket) {
+      console.error("Upload ticket creation error:", ticketError);
+
+      return json(res, 500, {
+        error: "Could not create secure upload ownership record. Please try again."
+      });
+    }
+
+    // Return upload details to the authenticated uploader.
     return json(res, 200, {
       success: true,
       bucket: BUCKET,
-      storagePath: data.path || storagePath,
+      storagePath,
       token: data.token,
       contentType,
+      ticketId: ticket.id,
+      ticketExpiresAt,
       permissionExpiresAt: auth.uploadAccess.expires_at
     });
 
