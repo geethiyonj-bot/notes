@@ -139,25 +139,21 @@ export default function App() {
   const [year, setYear] = useState("2");
   const [semester, setSemester] = useState("4");
   const [type, setType] = useState("All resources");
-
   const [query, setQuery] = useState("");
   const [results, setResults] = useState([]);
   const [searched, setSearched] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-
   const [admin, setAdmin] = useState(false);
   const [menu, setMenu] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
-
   const [session, setSession] = useState(null);
   const [account, setAccount] = useState(null);
   const [accountLoading, setAccountLoading] = useState(true);
   const [paying, setPaying] = useState(false);
   const [payMessage, setPayMessage] = useState("");
   const [viewerOpen, setViewerOpen] = useState(false);
-
-  async function refreshAccount(currentSession = session) {
+async function refreshAccount(currentSession = session) {
     if (!currentSession?.access_token) {
       setAccount(null);
       return;
@@ -196,20 +192,7 @@ export default function App() {
       setSession(data.session);
 
       if (data.session) {
-        await refreshAccount(data.session);
-
-
-
-
-
-
-
-
-
-
-
-
-      import React, { useEffect, useState } from "react";
+        await refreshAccount(data.ses import React, { useEffect, useState } from "react";
 import { createClient } from "@supabase/supabase-js";
 import { motion } from "framer-motion";
 import {
