@@ -1,10 +1,11 @@
+from pathlib import Path
 
-import path from "node:path";
+code = r'''import path from "node:path";
 import JSZip from "jszip";
 import mammoth from "mammoth";
 import pdfParse from "pdf-parse";
-import { supabaseAdmin, json } from "../lib/supabase.js";
-import { requireAdmin } from "../lib/require-admin.js";
+import { json } from "../lib/supabase.js";
+import { requireUploadAccess } from "../lib/require-upload-access.js";
 
 const BUCKET = process.env.SUPABASE_BUCKET || "academic-pdfs";
 
@@ -119,7 +120,10 @@ function chunksFromText(text) {
 }
 
 async function inspectZip(buffer, extension) {
-  const zip = await JSZip.loadAsync(buffer);
+  const zip = await JSZip.loadAsync(buffer, {
+    checkCRC32: false,
+    createFolders: false
+  });
 
   const entries = Object.values(zip.files)
     .filter(entry => !entry.dir);
@@ -131,10 +135,17 @@ async function inspectZip(buffer, extension) {
   let totalSize = 0;
 
   for (const entry of entries) {
-    const size = Number(entry._data?.uncompressedSize || 0);
+    // JSZip's _data field is an internal implementation detail.
+    // This check is only an additional guard; it is not a substitute
+    // for a dedicated malware scanner or a hardened archive parser.
+    const size = Number(entry._data?.uncompressedSize);
 
-    if (!Number.isFinite(size) || size < 0 || size > MAX_ENTRY_SIZE) {
-      throw new Error("Document contains an oversized compressed entry.");
+    if (
+      !Number.isFinite(size) ||
+      size < 0 ||
+      size > MAX_ENTRY_SIZE
+    ) {
+      throw new Error("Document contains an oversized or invalid archive entry.");
     }
 
     totalSize += size;
@@ -143,7 +154,13 @@ async function inspectZip(buffer, extension) {
       throw new Error("Document expands beyond the permitted size.");
     }
 
-    if (entry.name.startsWith("/") || entry.name.includes("../")) {
+    const normalizedName = entry.name.replace(/\\/g, "/");
+
+    if (
+      normalizedName.startsWith("/") ||
+      normalizedName.split("/").includes("..") ||
+      normalizedName.includes("\0")
+    ) {
       throw new Error("Invalid document archive structure.");
     }
   }
@@ -246,7 +263,10 @@ async function extractXlsx(zip) {
   const output = [];
 
   for (let i = 0; i < Math.min(sheetNames.length, MAX_PAGES); i++) {
-    const xml = await zip.file(sheetNames[i]).async("string");
+    const sheetFile = zip.file(sheetNames[i]);
+    if (!sheetFile) continue;
+
+    const xml = await sheetFile.async("string");
 
     const rows = [
       ...xml.matchAll(/<row\b[^>]*>([\s\S]*?)<\/row>/g)
@@ -315,7 +335,10 @@ async function extractContent(buffer, extension, zip) {
     const pages = [];
 
     for (let i = 0; i < Math.min(slideNames.length, MAX_PAGES); i++) {
-      const xml = await zip.file(slideNames[i]).async("string");
+      const slideFile = zip.file(slideNames[i]);
+      if (!slideFile) continue;
+
+      const xml = await slideFile.async("string");
       const text = xmlText(xml).slice(0, CHUNK_SIZE);
 
       if (text) {
@@ -485,7 +508,9 @@ export default async function handler(req, res) {
   let insertedResourceId = null;
 
   try {
-    const auth = await requireAdmin(req, res);
+    // The server verifies login and an approved, unexpired 10-day grant.
+    // Never trust a permission flag sent by the browser.
+    const auth = await requireUploadAccess(req, res);
     if (!auth) return;
 
     db = auth.db;
@@ -561,6 +586,7 @@ export default async function handler(req, res) {
       resourceId: resource.id,
       indexed: extracted.supported && extracted.pages.length > 0,
       indexedPages: extracted.pages.length,
+      permissionExpiresAt: auth.uploadAccess.expires_at,
       message: extracted.reason ||
         (extracted.pages.length
           ? "File uploaded and text indexed."
@@ -568,9 +594,8 @@ export default async function handler(req, res) {
     });
 
   } catch (error) {
-    console.error("Admin finalize/index error:", error);
+    console.error("Secure finalize/index error:", error);
 
-    // Remove an incomplete database record.
     if (db && insertedResourceId) {
       const { error: deleteError } = await db
         .from("resources")
@@ -587,7 +612,6 @@ export default async function handler(req, res) {
     });
 
   } finally {
-    // Remove the uploaded object if processing did not complete.
     if (db && cleanupPath && !keepFile) {
       const { error: cleanupError } = await db.storage
         .from(BUCKET)
@@ -599,3 +623,8 @@ export default async function handler(req, res) {
     }
   }
 }
+'''
+
+path = Path("/mnt/data/admin-finalize.js")
+path.write_text(code, encoding="utf-8")
+print(f"Created {path} ({len(code.splitlines())} lines, {path.stat().st_size} bytes)")
