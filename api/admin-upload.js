@@ -3,7 +3,7 @@ import crypto from "crypto";
 import path from "path";
 import { supabaseAdmin, json } from "../lib/supabase.js";
 
-const MAX_SIZE = 25 * 1024 * 1024;
+const MAX_SIZE = 30 * 1024 * 1024;
 const BUCKET = process.env.SUPABASE_BUCKET || "academic-pdfs";
 
 const MIME_TYPES = {
@@ -12,16 +12,23 @@ const MIME_TYPES = {
   pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
   doc: "application/msword",
   docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  xls: "application/vnd.ms-excel",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  csv: "text/csv",
+  txt: "text/plain",
   jpg: "image/jpeg",
   jpeg: "image/jpeg",
-  png: "image/png"
+  png: "image/png",
+  webp: "image/webp",
+  rtf: "application/rtf",
+  odt: "application/vnd.oasis.opendocument.text",
+  ods: "application/vnd.oasis.opendocument.spreadsheet",
+  odp: "application/vnd.oasis.opendocument.presentation"
 };
 
 export default async function handler(req, res) {
   if (req.method !== "POST") {
-    return json(res, 405, {
-      error: "Method not allowed."
-    });
+    return json(res, 405, { error: "Method not allowed." });
   }
 
   try {
@@ -55,10 +62,11 @@ export default async function handler(req, res) {
       !department ||
       !year ||
       !semester ||
+      !subject ||
       size === undefined
     ) {
       return json(res, 400, {
-        error: "Please provide all required file and academic details."
+        error: "Please provide the file and all required academic details."
       });
     }
 
@@ -68,7 +76,7 @@ export default async function handler(req, res) {
       Number(size) > MAX_SIZE
     ) {
       return json(res, 413, {
-        error: "File size must be between 1 byte and 25 MB."
+        error: "Each file must be between 1 byte and 30 MB."
       });
     }
 
@@ -77,12 +85,11 @@ export default async function handler(req, res) {
 
     if (!contentType) {
       return json(res, 400, {
-        error: "Unsupported format. Use PDF, PPT, PPTX, DOC, DOCX, JPG, JPEG or PNG."
+        error: "This file format is not supported."
       });
     }
 
-    const storagePath =
-      `uploads/${crypto.randomUUID()}.${extension}`;
+    const storagePath = `uploads/${crypto.randomUUID()}.${extension}`;
 
     const db = supabaseAdmin();
 
@@ -94,24 +101,14 @@ export default async function handler(req, res) {
 
     return json(res, 200, {
       success: true,
+      bucket: BUCKET,
       storagePath: data.path || storagePath,
       token: data.token,
-      contentType,
-      metadata: {
-        filename,
-        title,
-        department,
-        year,
-        semester,
-        unit: unit || "",
-        subject: subject || "",
-        subjectCode: subjectCode || "",
-        resourceType: resourceType || "Study materials"
-      }
+      contentType
     });
 
   } catch (error) {
-    console.error("Upload URL error:", error);
+    console.error("Admin signed upload error:", error);
 
     return json(res, 500, {
       error: error.message || "Could not create secure upload link."
