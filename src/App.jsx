@@ -607,17 +607,20 @@ function AuthModal({ onClose, onSuccess }) {
     try {
       let result;
 
-      if (mode === "login") {
-        result = await supabase.auth.signInWithPassword(
-          {
-            email: email.trim(),
-            password
-          },
-          {
-            captchaToken
-          }
-        );
+     if (mode === "login") {
+  result = await supabase.auth.signInWithPassword({
+    email: email.trim(),
+    password,
+    options: {
+      captchaToken
+    }
+  });
 
+  if (result.error) throw result.error;
+
+  onSuccess();
+  return;
+}
         if (result.error) throw result.error;
 
         onSuccess();
