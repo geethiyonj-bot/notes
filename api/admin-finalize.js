@@ -1,12 +1,37 @@
 
-import path from "path";
+import path from "node:path";
 import JSZip from "jszip";
 import mammoth from "mammoth";
 import pdfParse from "pdf-parse";
 import { supabaseAdmin, json } from "../lib/supabase.js";
+import { requireAdmin } from "../lib/require-admin.js";
 
 const BUCKET = process.env.SUPABASE_BUCKET || "academic-pdfs";
+
+const MAX_FILE_SIZE = 30 * 1024 * 1024;
+const MAX_UNCOMPRESSED_SIZE = 120 * 1024 * 1024;
+const MAX_ZIP_ENTRIES = 1000;
+const MAX_ENTRY_SIZE = 30 * 1024 * 1024;
+const MAX_EXTRACTED_TEXT = 5 * 1024 * 1024;
+const MAX_PAGES = 500;
 const CHUNK_SIZE = 7000;
+
+const ALLOWED_EXTENSIONS = [
+  "pdf", "docx", "pptx", "xlsx", "csv", "txt", "rtf"
+];
+
+const DEPARTMENTS = [
+  "CSE", "IT", "AI & DS", "AI & ML",
+  "ECE", "EEE", "Mechanical", "Civil"
+];
+
+const RESOURCE_TYPES = [
+  "CIE question papers",
+  "Semester question papers",
+  "Lab practical questions",
+  "Lab manuals",
+  "Study materials"
+];
 
 function decodeXml(value = "") {
   return value
@@ -15,10 +40,18 @@ function decodeXml(value = "") {
     .replace(/&gt;/g, ">")
     .replace(/&quot;/g, '"')
     .replace(/&apos;/g, "'")
-    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
-    .replace(/&#x([\da-f]+);/gi, (_, n) =>
-      String.fromCodePoint(parseInt(n, 16))
-    );
+    .replace(/&#(\d+);/g, (_, n) => {
+      const code = Number(n);
+      return code >= 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : "";
+    })
+    .replace(/&#x([\da-f]+);/gi, (_, n) => {
+      const code = parseInt(n, 16);
+      return code >= 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : "";
+    });
 }
 
 function xmlText(xml) {
@@ -34,7 +67,10 @@ function xmlText(xml) {
 }
 
 function chunksFromText(text) {
-  const clean = String(text || "").replace(/\r/g, "").trim();
+  const clean = String(text || "")
+    .replace(/\r/g, "")
+    .slice(0, MAX_EXTRACTED_TEXT)
+    .trim();
 
   if (!clean) return [];
 
@@ -47,13 +83,19 @@ function chunksFromText(text) {
   let current = "";
 
   for (const paragraph of paragraphs) {
+    if (chunks.length >= MAX_PAGES) break;
+
     if (paragraph.length > CHUNK_SIZE) {
       if (current) {
         chunks.push(current);
         current = "";
       }
 
-      for (let i = 0; i < paragraph.length; i += CHUNK_SIZE) {
+      for (
+        let i = 0;
+        i < paragraph.length && chunks.length < MAX_PAGES;
+        i += CHUNK_SIZE
+      ) {
         chunks.push(paragraph.slice(i, i + CHUNK_SIZE));
       }
     } else if (!current) {
@@ -66,7 +108,9 @@ function chunksFromText(text) {
     }
   }
 
-  if (current) chunks.push(current);
+  if (current && chunks.length < MAX_PAGES) {
+    chunks.push(current);
+  }
 
   return chunks.map((page_text, i) => ({
     page_number: i + 1,
@@ -74,9 +118,114 @@ function chunksFromText(text) {
   }));
 }
 
-async function extractXlsx(buffer) {
+async function inspectZip(buffer, extension) {
   const zip = await JSZip.loadAsync(buffer);
 
+  const entries = Object.values(zip.files)
+    .filter(entry => !entry.dir);
+
+  if (entries.length === 0 || entries.length > MAX_ZIP_ENTRIES) {
+    throw new Error("Invalid or excessively large Office document.");
+  }
+
+  let totalSize = 0;
+
+  for (const entry of entries) {
+    const size = Number(entry._data?.uncompressedSize || 0);
+
+    if (!Number.isFinite(size) || size < 0 || size > MAX_ENTRY_SIZE) {
+      throw new Error("Document contains an oversized compressed entry.");
+    }
+
+    totalSize += size;
+
+    if (totalSize > MAX_UNCOMPRESSED_SIZE) {
+      throw new Error("Document expands beyond the permitted size.");
+    }
+
+    if (entry.name.startsWith("/") || entry.name.includes("../")) {
+      throw new Error("Invalid document archive structure.");
+    }
+  }
+
+  const names = new Set(entries.map(entry => entry.name));
+
+  if (extension === "docx" && !names.has("word/document.xml")) {
+    throw new Error("The uploaded file is not a valid DOCX document.");
+  }
+
+  if (
+    extension === "pptx" &&
+    !names.has("ppt/presentation.xml")
+  ) {
+    throw new Error("The uploaded file is not a valid PPTX presentation.");
+  }
+
+  if (
+    extension === "xlsx" &&
+    !names.has("xl/workbook.xml")
+  ) {
+    throw new Error("The uploaded file is not a valid XLSX workbook.");
+  }
+
+  return zip;
+}
+
+function validateFileSignature(buffer, extension) {
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+    throw new Error("The uploaded file is empty.");
+  }
+
+  if (extension === "pdf") {
+    const header = buffer.subarray(0, 1024).toString("latin1");
+
+    if (!header.includes("%PDF-")) {
+      throw new Error("The uploaded file is not a valid PDF.");
+    }
+
+    return;
+  }
+
+  if (["docx", "pptx", "xlsx"].includes(extension)) {
+    if (
+      buffer.length < 4 ||
+      buffer[0] !== 0x50 ||
+      buffer[1] !== 0x4b
+    ) {
+      throw new Error("Invalid Office document file signature.");
+    }
+
+    return;
+  }
+
+  if (extension === "rtf") {
+    const header = buffer.subarray(0, 20).toString("ascii");
+
+    if (!header.startsWith("{\\rtf")) {
+      throw new Error("The uploaded file is not a valid RTF document.");
+    }
+
+    return;
+  }
+
+  if (extension === "txt" || extension === "csv") {
+    if (buffer.includes(0)) {
+      throw new Error("Invalid text file content.");
+    }
+
+    try {
+      new TextDecoder("utf-8", { fatal: true }).decode(buffer);
+    } catch {
+      throw new Error("Text file must use valid UTF-8 encoding.");
+    }
+
+    return;
+  }
+
+  throw new Error("Unsupported file format.");
+}
+
+async function extractXlsx(zip) {
   const sharedFile = zip.file("xl/sharedStrings.xml");
   let shared = [];
 
@@ -96,7 +245,7 @@ async function extractXlsx(buffer) {
 
   const output = [];
 
-  for (let i = 0; i < sheetNames.length; i++) {
+  for (let i = 0; i < Math.min(sheetNames.length, MAX_PAGES); i++) {
     const xml = await zip.file(sheetNames[i]).async("string");
 
     const rows = [
@@ -127,14 +276,18 @@ async function extractXlsx(buffer) {
     if (rows.length) {
       output.push(`Sheet ${i + 1}\n${rows.join("\n")}`);
     }
+
+    if (output.join("\n").length >= MAX_EXTRACTED_TEXT) break;
   }
 
-  return output.join("\n\n");
+  return output.join("\n\n").slice(0, MAX_EXTRACTED_TEXT);
 }
 
-async function extractContent(buffer, extension) {
+async function extractContent(buffer, extension, zip) {
   if (extension === "pdf") {
-    const parsed = await pdfParse(buffer);
+    const parsed = await pdfParse(buffer, {
+      max: 1000
+    });
 
     return {
       supported: true,
@@ -152,8 +305,6 @@ async function extractContent(buffer, extension) {
   }
 
   if (extension === "pptx") {
-    const zip = await JSZip.loadAsync(buffer);
-
     const slideNames = Object.keys(zip.files)
       .filter(name => /^ppt\/slides\/slide\d+\.xml$/.test(name))
       .sort((a, b) =>
@@ -163,14 +314,14 @@ async function extractContent(buffer, extension) {
 
     const pages = [];
 
-    for (let i = 0; i < slideNames.length; i++) {
+    for (let i = 0; i < Math.min(slideNames.length, MAX_PAGES); i++) {
       const xml = await zip.file(slideNames[i]).async("string");
-      const text = xmlText(xml);
+      const text = xmlText(xml).slice(0, CHUNK_SIZE);
 
       if (text) {
         pages.push({
           page_number: i + 1,
-          page_text: text.slice(0, CHUNK_SIZE)
+          page_text: text
         });
       }
     }
@@ -181,7 +332,7 @@ async function extractContent(buffer, extension) {
   if (extension === "xlsx") {
     return {
       supported: true,
-      pages: chunksFromText(await extractXlsx(buffer))
+      pages: chunksFromText(await extractXlsx(zip))
     };
   }
 
@@ -209,100 +360,169 @@ async function extractContent(buffer, extension) {
   return {
     supported: false,
     pages: [],
-    reason: "The file was stored, but automatic text extraction is not enabled for this format yet."
+    reason: "Automatic text extraction is not enabled for this format."
+  };
+}
+
+function validateMetadata(body) {
+  const {
+    filename,
+    title,
+    department,
+    year,
+    semester,
+    unit,
+    subject,
+    subjectCode,
+    resourceType,
+    storagePath
+  } = body;
+
+  if (
+    typeof filename !== "string" ||
+    typeof title !== "string" ||
+    typeof subject !== "string" ||
+    typeof storagePath !== "string" ||
+    !filename.trim() ||
+    !title.trim() ||
+    !subject.trim()
+  ) {
+    throw new Error("Missing file or academic details.");
+  }
+
+  if (
+    filename.length > 200 ||
+    title.trim().length > 200 ||
+    subject.trim().length > 150 ||
+    String(subjectCode || "").length > 50
+  ) {
+    throw new Error("One or more academic fields are too long.");
+  }
+
+  if (!DEPARTMENTS.includes(department)) {
+    throw new Error("Invalid department.");
+  }
+
+  const academicYear = Number(year);
+  const academicSemester = Number(semester);
+  const academicUnit = unit === "" || unit == null ? null : Number(unit);
+
+  if (!Number.isInteger(academicYear) || academicYear < 1 || academicYear > 4) {
+    throw new Error("Invalid academic year.");
+  }
+
+  if (
+    !Number.isInteger(academicSemester) ||
+    academicSemester < 1 ||
+    academicSemester > 8
+  ) {
+    throw new Error("Invalid semester.");
+  }
+
+  if (
+    academicUnit !== null &&
+    (!Number.isInteger(academicUnit) || academicUnit < 1 || academicUnit > 5)
+  ) {
+    throw new Error("Invalid unit.");
+  }
+
+  if (!RESOURCE_TYPES.includes(resourceType)) {
+    throw new Error("Invalid resource type.");
+  }
+
+  if (
+    subjectCode != null &&
+    typeof subjectCode !== "string"
+  ) {
+    throw new Error("Invalid subject code.");
+  }
+
+  const extension = path.extname(filename).slice(1).toLowerCase();
+
+  if (!ALLOWED_EXTENSIONS.includes(extension)) {
+    throw new Error("Unsupported file extension.");
+  }
+
+  const expectedPath = /^uploads\/[0-9a-f-]{36}\.(pdf|docx|pptx|xlsx|csv|txt|rtf)$/i;
+
+  if (!expectedPath.test(storagePath)) {
+    throw new Error("Invalid storage path.");
+  }
+
+  if (!storagePath.toLowerCase().endsWith(`.${extension}`)) {
+    throw new Error("Filename and storage extension do not match.");
+  }
+
+  return {
+    extension,
+    resourceRecord: {
+      title: title.trim(),
+      department,
+      academic_year: academicYear,
+      semester: academicSemester,
+      unit: academicUnit,
+      subject: subject.trim(),
+      subject_code: subjectCode ? subjectCode.trim() : null,
+      resource_type: resourceType,
+      original_filename: path.basename(filename),
+      storage_path: storagePath
+    }
   };
 }
 
 export default async function handler(req, res) {
   if (req.method !== "POST") {
+    res.setHeader("Allow", "POST");
+
     return json(res, 405, {
       error: "Method not allowed."
     });
   }
 
-  try {
-    const adminKey = req.headers["x-admin-key"];
+  let db;
+  let cleanupPath = null;
+  let keepFile = false;
+  let insertedResourceId = null;
 
-    if (
-      !process.env.ADMIN_API_KEY ||
-      adminKey !== process.env.ADMIN_API_KEY
-    ) {
-      return json(res, 401, {
-        error: "Admin authentication failed."
-      });
-    }
+  try {
+    const auth = await requireAdmin(req, res);
+    if (!auth) return;
+
+    db = auth.db;
 
     const {
-      filename,
-      title,
-      department,
-      year,
-      semester,
-      unit,
-      subject,
-      subjectCode,
-      resourceType,
-      storagePath
-    } = req.body || {};
+      extension,
+      resourceRecord
+    } = validateMetadata(req.body || {});
 
-    if (
-      !filename ||
-      !title ||
-      !department ||
-      !year ||
-      !semester ||
-      !subject ||
-      !storagePath
-    ) {
+    cleanupPath = resourceRecord.storage_path;
+
+    const { data: fileData, error: downloadError } = await db.storage
+      .from(BUCKET)
+      .download(cleanupPath);
+
+    if (downloadError || !fileData) {
+      console.error("Storage download error:", downloadError);
       return json(res, 400, {
-        error: "Missing file or academic details."
+        error: "Could not retrieve the uploaded file."
       });
     }
 
-    if (!String(storagePath).startsWith("uploads/")) {
-      return json(res, 400, {
-        error: "Invalid storage path."
-      });
+    const buffer = Buffer.from(await fileData.arrayBuffer());
+
+    if (buffer.length === 0 || buffer.length > MAX_FILE_SIZE) {
+      throw new Error("Actual file size exceeds the 30 MB limit or is empty.");
     }
 
-    const db = supabaseAdmin();
+    validateFileSignature(buffer, extension);
 
-    const { data: fileData, error: downloadError } =
-      await db.storage
-        .from(BUCKET)
-        .download(storagePath);
+    let zip = null;
 
-    if (downloadError) throw downloadError;
+    if (["docx", "pptx", "xlsx"].includes(extension)) {
+      zip = await inspectZip(buffer, extension);
+    }
 
-    const buffer = Buffer.from(
-      await fileData.arrayBuffer()
-    );
-
-    const extension = path.extname(filename)
-      .slice(1)
-      .toLowerCase();
-
-    const extracted = await extractContent(
-      buffer,
-      extension
-    );
-
-    const resourceRecord = {
-      title: String(title).trim(),
-      department: String(department),
-      academic_year: Number(year),
-      semester: Number(semester),
-      unit: unit === "" || unit == null
-        ? null
-        : Number(unit),
-      subject: String(subject).trim(),
-      subject_code: subjectCode
-        ? String(subjectCode).trim()
-        : null,
-      resource_type: resourceType || "Study materials",
-      original_filename: filename,
-      storage_path: storagePath
-    };
+    const extracted = await extractContent(buffer, extension, zip);
 
     const { data: resource, error: insertError } = await db
       .from("resources")
@@ -310,9 +530,14 @@ export default async function handler(req, res) {
       .select("id")
       .single();
 
-    if (insertError) throw insertError;
+    if (insertError || !resource?.id) {
+      console.error("Resource insert error:", insertError);
+      throw new Error("Could not save the academic resource.");
+    }
 
-    if (extracted.pages.length) {
+    insertedResourceId = resource.id;
+
+    if (extracted.pages.length > 0) {
       const pageRows = extracted.pages.map(page => ({
         resource_id: resource.id,
         page_number: page.page_number,
@@ -323,14 +548,18 @@ export default async function handler(req, res) {
         .from("resource_pages")
         .insert(pageRows);
 
-      if (pagesError) throw pagesError;
+      if (pagesError) {
+        console.error("Resource page insert error:", pagesError);
+        throw new Error("Could not index the academic document.");
+      }
     }
+
+    keepFile = true;
 
     return json(res, 200, {
       success: true,
       resourceId: resource.id,
-      indexed: extracted.supported &&
-        extracted.pages.length > 0,
+      indexed: extracted.supported && extracted.pages.length > 0,
       indexedPages: extracted.pages.length,
       message: extracted.reason ||
         (extracted.pages.length
@@ -341,9 +570,32 @@ export default async function handler(req, res) {
   } catch (error) {
     console.error("Admin finalize/index error:", error);
 
-    return json(res, 500, {
-      error: error.message ||
-        "Could not save and index this resource."
+    // Remove an incomplete database record.
+    if (db && insertedResourceId) {
+      const { error: deleteError } = await db
+        .from("resources")
+        .delete()
+        .eq("id", insertedResourceId);
+
+      if (deleteError) {
+        console.error("Resource cleanup error:", deleteError);
+      }
+    }
+
+    return json(res, 400, {
+      error: error.message || "Could not save and index this resource."
     });
+
+  } finally {
+    // Remove the uploaded object if processing did not complete.
+    if (db && cleanupPath && !keepFile) {
+      const { error: cleanupError } = await db.storage
+        .from(BUCKET)
+        .remove([cleanupPath]);
+
+      if (cleanupError) {
+        console.error("Uploaded file cleanup error:", cleanupError);
+      }
+    }
   }
 }
