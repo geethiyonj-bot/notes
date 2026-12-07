@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { createClient } from "@supabase/supabase-js";
+import { Turnstile } from "@marsidev/react-turnstile";
 import { motion } from "framer-motion";
 import {
   Search, BookOpen, FileText, FlaskConical, GraduationCap,
