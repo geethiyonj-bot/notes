@@ -4,7 +4,7 @@ code = r'''import path from "node:path";
 import JSZip from "jszip";
 import mammoth from "mammoth";
 import pdfParse from "pdf-parse";
-import { json } from "../lib/supabase.js";
+import { supabaseAdmin, json } from "../lib/supabase.js";
 import { requireUploadAccess } from "../lib/require-upload-access.js";
 
 const BUCKET = process.env.SUPABASE_BUCKET || "academic-pdfs";
@@ -135,8 +135,8 @@ async function inspectZip(buffer, extension) {
   let totalSize = 0;
 
   for (const entry of entries) {
-    // Additional archive-size guard. JSZip's _data is internal and
-    // this is not a replacement for hardened archive parsing/scanning.
+    // JSZip's _data is an internal property. This is a supplementary
+    // limit only, not a complete ZIP-bomb or malware defense.
     const size = Number(entry._data?.uncompressedSize);
 
     if (
@@ -477,7 +477,6 @@ function validateMetadata(body) {
     throw new Error("Filename and storage extension do not match.");
   }
 
-  // Validate the ticket identifier before using it in a database query.
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(ticketId)) {
     throw new Error("Invalid upload ticket.");
   }
@@ -509,7 +508,8 @@ export default async function handler(req, res) {
     });
   }
 
-  let db;
+  let db = null;
+  let adminDb = null;
   let cleanupPath = null;
   let keepFile = false;
   let insertedResourceId = null;
@@ -519,7 +519,12 @@ export default async function handler(req, res) {
     const auth = await requireUploadAccess(req, res);
     if (!auth) return;
 
+    // User-scoped client is used for academic database inserts.
     db = auth.db;
+
+    // Service-role client is used only for private ticket and storage
+    // operations because authenticated users have no direct table access.
+    adminDb = supabaseAdmin();
 
     const {
       extension,
@@ -527,11 +532,12 @@ export default async function handler(req, res) {
       resourceRecord
     } = validateMetadata(req.body || {});
 
-    // Claim the ticket exactly once. The filters bind it to this user,
-    // this exact storage path, an unexpired ticket and an unused ticket.
+    // Atomically claim this ticket once. These filters ensure that it
+    // belongs to the current user, matches this exact file, has not
+    // expired, and has never been consumed.
     const now = new Date().toISOString();
 
-    const { data: ticket, error: ticketError } = await db
+    const { data: ticket, error: ticketError } = await adminDb
       .from("upload_file_tickets")
       .update({
         consumed_at: now
@@ -546,6 +552,7 @@ export default async function handler(req, res) {
 
     if (ticketError) {
       console.error("Upload ticket verification error:", ticketError);
+
       return json(res, 500, {
         error: "Could not verify the upload ticket."
       });
@@ -557,11 +564,12 @@ export default async function handler(req, res) {
       });
     }
 
-    // Only set cleanupPath after the ticket is successfully claimed.
-    // This prevents a user from making the server delete another file.
+    // Set cleanupPath only after successfully claiming the user's ticket.
     cleanupPath = resourceRecord.storage_path;
 
-    const { data: fileData, error: downloadError } = await db.storage
+    // Use the service-role client for storage access. The storage path
+    // has already been verified against the authenticated user's ticket.
+    const { data: fileData, error: downloadError } = await adminDb.storage
       .from(BUCKET)
       .download(cleanupPath);
 
@@ -658,8 +666,8 @@ export default async function handler(req, res) {
     });
 
   } finally {
-    if (db && cleanupPath && !keepFile) {
-      const { error: cleanupError } = await db.storage
+    if (adminDb && cleanupPath && !keepFile) {
+      const { error: cleanupError } = await adminDb.storage
         .from(BUCKET)
         .remove([cleanupPath]);
 
