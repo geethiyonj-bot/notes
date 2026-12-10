@@ -9,9 +9,9 @@ function sendStatus(res, request) {
       ? {
           id: request.id,
           status: request.status,
-          requestedAt: request.requested_at,
-          reviewedAt: request.reviewed_at,
-          expiresAt: request.expires_at
+          requested_at: request.requested_at,
+          reviewed_at: request.reviewed_at,
+          expires_at: request.expires_at
         }
       : null
   });
@@ -132,9 +132,9 @@ export default async function handler(req, res) {
       request: {
         id: savedRequest.id,
         status: savedRequest.status,
-        requestedAt: savedRequest.requested_at,
-        reviewedAt: savedRequest.reviewed_at,
-        expiresAt: savedRequest.expires_at
+        requested_at: savedRequest.requested_at,
+        reviewed_at: savedRequest.reviewed_at,
+        expires_at: savedRequest.expires_at
       }
     });
 
