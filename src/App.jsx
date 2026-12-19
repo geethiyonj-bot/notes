@@ -422,10 +422,25 @@ export default function App() {
                       <div className="meta"><span><BookOpen />{r.subject}</span>
                         <span><Layers3 />{r.resourceType}</span><span><FileText />Page {r.page}</span></div>
                     </div>
-                    <button className="open" onClick={() => r.pdfUrl
-                      ? window.open(`${r.pdfUrl}#page=${r.page}`, "_blank", "noopener,noreferrer") : null}>
-                      Open PDF <ArrowUpRight size={15} />
-                    </button>
+                    <button
+  className="open"
+  onClick={() => {
+    if (r.fileUrl) {
+      const isPdf = String(r.original_filename || "")
+        .toLowerCase()
+        .endsWith(".pdf");
+
+      const url = isPdf
+        ? `${r.fileUrl}#page=${r.page || 1}`
+        : r.fileUrl;
+
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  }}
+  disabled={!r.fileUrl}
+>
+  Preview Document <ArrowUpRight size={15} />
+</button>
                   </motion.article>
                 ))}
               </div>
