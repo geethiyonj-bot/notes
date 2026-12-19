@@ -427,7 +427,7 @@ export default function App() {
                     <div className="resultbody">
                       <div className="tags"><span>{r.department}</span><span>YEAR {r.year}</span>
                         <span>SEM {r.semester}</span>{r.unit && <b>UNIT {r.unit}</b>}</div>
-                      <h4>{r.title}</h4><p>{r.excerpt}</p>
+                      <h4>{r.title}</h4>
                       <div className="meta"><span><BookOpen />{r.subject}</span>
                         <span><Layers3 />{r.resourceType}</span><span><FileText />Page {r.page}</span></div>
                     </div>
