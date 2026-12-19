@@ -1,4 +1,7 @@
 import React, { useEffect, useState } from "react";
+import JSZip from "jszip";
+import * as XLSX from "xlsx";
+import mammoth from "mammoth/mammoth.browser";
 import { createClient } from "@supabase/supabase-js";
 import { Turnstile } from "@marsidev/react-turnstile";
 import { motion } from "framer-motion";
@@ -1260,9 +1263,250 @@ function Admin({ session, onClose, onSignIn }) {
  * Uses the authenticated /api/search endpoint and existing filters.
  * A true no-download policy also requires private storage and server-side streaming.
  */
+
+function DocumentPreview({ document }) {
+  const [content, setContent] = useState(null);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+
+  const extension = String(
+    document.original_filename || document.title || ""
+  ).split(".").pop().toLowerCase();
+
+  useEffect(() => {
+    let active = true;
+
+    async function loadDocument() {
+      setLoading(true);
+      setError("");
+      setContent(null);
+
+      try {
+        if (!document.fileUrl) {
+          throw new Error("Secure document URL is unavailable.");
+        }
+
+        const response = await fetch(document.fileUrl);
+        if (!response.ok) {
+          throw new Error("Could not retrieve this document.");
+        }
+
+        const buffer = await response.arrayBuffer();
+
+        if (!active) return;
+
+        if (["pptx"].includes(extension)) {
+          const zip = await JSZip.loadAsync(buffer);
+          const slideFiles = Object.keys(zip.files)
+            .filter(name => /^ppt\/slides\/slide\d+\.xml$/.test(name))
+            .sort((a, b) => {
+              const na = Number(a.match(/slide(\d+)/)[1]);
+              const nb = Number(b.match(/slide(\d+)/)[1]);
+              return na - nb;
+            });
+
+          const slides = [];
+
+          for (const name of slideFiles) {
+            const xml = await zip.files[name].async("text");
+            const parsed = new DOMParser().parseFromString(
+              xml,
+              "application/xml"
+            );
+
+            const paragraphs = Array.from(
+              parsed.getElementsByTagName("a:p")
+            ).map(p =>
+              Array.from(p.getElementsByTagName("a:t"))
+                .map(t => t.textContent)
+                .join("")
+            ).filter(Boolean);
+
+            slides.push(paragraphs);
+          }
+
+          if (active) setContent({ type: "slides", data: slides });
+        }
+
+        else if (extension === "docx") {
+          const result = await mammoth.extractRawText({
+            arrayBuffer: buffer
+          });
+
+          if (active) {
+            setContent({ type: "text", data: result.value });
+          }
+        }
+
+        else if (["xlsx", "xls", "csv"].includes(extension)) {
+          const workbook = XLSX.read(buffer, {
+            type: "array",
+            cellDates: true
+          });
+
+          const sheets = workbook.SheetNames.map(name => ({
+            name,
+            rows: XLSX.utils.sheet_to_json(
+              workbook.Sheets[name],
+              {
+                header: 1,
+                defval: "",
+                raw: false
+              }
+            ).slice(0, 200)
+          }));
+
+          if (active) setContent({ type: "sheets", data: sheets });
+        }
+
+        else if (["txt", "rtf"].includes(extension)) {
+          let text = new TextDecoder("utf-8").decode(buffer);
+
+          if (extension === "rtf") {
+            text = text
+              .replace(/\\par[d]?/g, "\n")
+              .replace(/\\'[0-9a-f]{2}/gi, "")
+              .replace(/\\[a-z]+-?\d* ?/gi, "")
+              .replace(/[{}]/g, "");
+          }
+
+          if (active) setContent({ type: "text", data: text });
+        }
+
+        else if (extension === "pdf") {
+          if (active) setContent({ type: "pdf", data: document.fileUrl });
+        }
+
+        else {
+          throw new Error(
+            "This format is not yet supported by the document viewer."
+          );
+        }
+      } catch (err) {
+        if (active) setError(err.message || "Document preview failed.");
+      } finally {
+        if (active) setLoading(false);
+      }
+    }
+
+    loadDocument();
+
+    return () => {
+      active = false;
+    };
+  }, [document.fileUrl, document.original_filename, document.title, extension]);
+
+  if (loading) {
+    return <div style={{ padding: 25, color: "#b8dcf5" }}>Loading document preview…</div>;
+  }
+
+  if (error) {
+    return <div style={{ padding: 25, color: "#ffbd9f" }}>{error}</div>;
+  }
+
+  if (!content) return null;
+
+  const panelStyle = {
+    background: "#fff",
+    color: "#182333",
+    padding: 20,
+    minHeight: 300,
+    overflow: "auto"
+  };
+
+  if (content.type === "pdf") {
+    return (
+      <iframe
+        title={document.title}
+        src={`${content.data}#toolbar=0&navpanes=0`}
+        style={{ width: "100%", height: "70vh", border: 0 }}
+      />
+    );
+  }
+
+  if (content.type === "text") {
+    return (
+      <pre style={{
+        ...panelStyle,
+        whiteSpace: "pre-wrap",
+        overflowWrap: "anywhere",
+        fontFamily: "Arial, sans-serif",
+        lineHeight: 1.7
+      }}>
+        {content.data || "No readable text found."}
+      </pre>
+    );
+  }
+
+  if (content.type === "slides") {
+    return (
+      <div style={{ ...panelStyle, display: "grid", gap: 16 }}>
+        {content.data.map((slide, index) => (
+          <section key={index} style={{
+            border: "1px solid #ccd5df",
+            borderRadius: 10,
+            padding: 20,
+            minHeight: 160,
+            background: "#f8fbff"
+          }}>
+            <h3>Slide {index + 1}</h3>
+            {slide.length ? slide.map((line, i) => (
+              <p key={i} style={{ lineHeight: 1.6 }}>{line}</p>
+            )) : <p>No readable text on this slide.</p>}
+          </section>
+        ))}
+      </div>
+    );
+  }
+
+  if (content.type === "sheets") {
+    return (
+      <div style={{ ...panelStyle, display: "grid", gap: 24 }}>
+        {content.data.map((sheet, index) => (
+          <section key={index}>
+            <h3>{sheet.name}</h3>
+            <div style={{ overflowX: "auto" }}>
+              <table style={{
+                borderCollapse: "collapse",
+                width: "100%",
+                fontSize: 13
+              }}>
+                <tbody>
+                  {sheet.rows.map((row, rowIndex) => (
+                    <tr key={rowIndex}>
+                      {row.map((cell, cellIndex) => {
+                        const Tag = rowIndex === 0 ? "th" : "td";
+                        return (
+                          <Tag key={cellIndex} style={{
+                            border: "1px solid #ccd5df",
+                            padding: 8,
+                            textAlign: "left",
+                            minWidth: 90
+                          }}>
+                            {String(cell)}
+                          </Tag>
+                        );
+                      })}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {sheet.rows.length >= 200 && (
+              <p>Preview limited to the first 200 rows.</p>
+            )}
+          </section>
+        ))}
+      </div>
+    );
+  }
+
+  return null;
+}
+
 function MultiPdfViewer({
   session, department, setDepartment, year, setYear,
-  semester, setSemester, type, setType, onBack, onSignIn, onAccountRefresh
+  semester, setSemester, type, setType, onBack, onSignIn
 }) {
   const [term, setTerm] = useState("");
   const [matches, setMatches] = useState([]);
@@ -1272,40 +1516,326 @@ function MultiPdfViewer({
   const [message, setMessage] = useState("");
   const [maximizedId, setMaximizedId] = useState(null);
 
-  async function findDocuments(event) {
-    event?.preventDefault();
+  async function findDocuments(e) {
+    e?.preventDefault();
+
     if (term.trim().length < 2) {
-      setMessage("Enter at least two characters to search the academic library.");
+      setMessage("Enter at least two characters to search.");
       return;
     }
+
     if (!session?.access_token) {
-      setMessage("Sign in with your student account to search and open PDFs.");
+      setMessage("Please sign in to search.");
       return;
     }
+
     setBusy(true);
     setMessage("");
-    const params = new URLSearchParams({ q: term.trim(), department, year, semester });
+
+    const params = new URLSearchParams({
+      q: term.trim(),
+      department,
+      year,
+      semester
+    });
+
     if (type !== "All resources") params.set("type", type);
+
     try {
       const response = await fetch(`/api/search?${params}`, {
-        headers: { Authorization: `Bearer ${session.access_token}` }
+        headers: {
+          Authorization: `Bearer ${session.access_token}`
+        }
       });
+
       const data = await response.json();
-      if (onAccountRefresh) await onAccountRefresh(session);
+
       if (response.status === 402) {
         setMatches([]);
-        setMessage(data.error || "Your free searches for this 24-hour window are finished.");
+        setMessage(data.error || "Your free searches are finished.");
         return;
       }
-      if (!response.ok) throw new Error(data.error || "Search failed.");
-      setMatches(data.results || []);
-      if (!data.results?.length) setMessage("No matching PDFs found. Try another keyword or filter.");
+
+      if (!response.ok) {
+        throw new Error(data.error || "Search failed.");
+      }
+
+      const normalized = (data.results || []).map(item => ({
+        ...item,
+        id: item.resource_id || item.id,
+        page: item.page_number || item.page || 1,
+        year: item.academic_year || item.year,
+        excerpt: item.page_text || item.excerpt || "",
+        resourceType: item.resource_type || item.resourceType,
+        fileUrl: item.fileUrl || item.pdfUrl || null,
+        original_filename: item.original_filename || item.title || ""
+      }));
+
+      setMatches(normalized);
+
+      if (!normalized.length) {
+        setMessage("No matching resources found.");
+      }
     } catch (err) {
-      setMessage(err.message || "Could not search the academic library.");
+      setMessage(err.message || "Search failed.");
     } finally {
       setBusy(false);
     }
   }
+
+  function addDocument(result) {
+    if (!result.fileUrl) {
+      setMessage(
+        "Secure file URL is missing. Please check the search API."
+      );
+      return;
+    }
+
+    const key = `${result.id}-${result.fileUrl}`;
+
+    const existing = documents.find(doc => doc.key === key);
+
+    if (existing) {
+      setActiveId(key);
+      return;
+    }
+
+    const next = { ...result, key };
+
+    setDocuments(current => [...current, next]);
+    setActiveId(key);
+    setMaximizedId(null);
+    setMessage("");
+  }
+
+  function removeDocument(key) {
+    setDocuments(current => current.filter(doc => doc.key !== key));
+
+    if (activeId === key) {
+      const remaining = documents.filter(doc => doc.key !== key);
+      setActiveId(remaining.at(-1)?.key || null);
+    }
+
+    if (maximizedId === key) setMaximizedId(null);
+  }
+
+  const visibleDocs = maximizedId
+    ? documents.filter(doc => doc.key === maximizedId)
+    : documents;
+
+  const fieldStyle = {
+    width: "100%",
+    minWidth: 0,
+    padding: "12px 13px",
+    borderRadius: 10,
+    border: "1px solid rgba(40,174,255,.42)",
+    background: "#061b3b",
+    color: "#eef8ff"
+  };
+
+  const actionStyle = {
+    border: "1px solid rgba(0,205,255,.55)",
+    borderRadius: 10,
+    background: "linear-gradient(135deg,#0755a8,#06316b)",
+    color: "#fff",
+    padding: "10px 14px",
+    cursor: "pointer",
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 8,
+    fontWeight: 700
+  };
+
+  return (
+    <section style={{
+      maxWidth: 1450,
+      margin: "24px auto",
+      padding: "clamp(14px,2vw,26px)",
+      color: "#eef8ff"
+    }}>
+      <button type="button" onClick={onBack} style={actionStyle}>
+        <ArrowLeft size={17} /> Back to Home
+      </button>
+
+      <h1>VIMAL HUB · Multi-Format Document Viewer</h1>
+      <p>Search and read your academic documents.</p>
+
+      {!session ? (
+        <div style={{ padding: 25, background: "#061d40" }}>
+          <h2>Student sign-in required</h2>
+          <button onClick={onSignIn} style={actionStyle}>
+            Student sign in
+          </button>
+        </div>
+      ) : (
+        <>
+          <form onSubmit={findDocuments} style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit,minmax(145px,1fr))",
+            gap: 12,
+            padding: 16,
+            borderRadius: 16,
+            background: "#061a38"
+          }}>
+            <input
+              value={term}
+              onChange={e => setTerm(e.target.value)}
+              placeholder="Search academic content"
+              style={fieldStyle}
+            />
+
+            <select value={department} onChange={e => setDepartment(e.target.value)} style={fieldStyle}>
+              {departments.map(item => <option key={item}>{item}</option>)}
+            </select>
+
+            <select value={year} onChange={e => {
+              setYear(e.target.value);
+              setSemester(String(sems[e.target.value][0]));
+            }} style={fieldStyle}>
+              {[1, 2, 3, 4].map(item => <option key={item} value={item}>Year {item}</option>)}
+            </select>
+
+            <select value={semester} onChange={e => setSemester(e.target.value)} style={fieldStyle}>
+              {sems[year].map(item => <option key={item} value={item}>Semester {item}</option>)}
+            </select>
+
+            <select value={type} onChange={e => setType(e.target.value)} style={fieldStyle}>
+              {resourceTypes.map(item => <option key={item}>{item}</option>)}
+            </select>
+
+            <button type="submit" disabled={busy} style={actionStyle}>
+              <Search size={17} /> {busy ? "Searching…" : "Search"}
+            </button>
+          </form>
+
+          {message && (
+            <div role="status" style={{
+              marginTop: 12,
+              padding: 12,
+              background: "#583b16",
+              borderRadius: 10,
+              whiteSpace: "pre-wrap"
+            }}>
+              {message}
+            </div>
+          )}
+
+          {matches.length > 0 && (
+            <div style={{ marginTop: 20 }}>
+              <h3>Search results · {matches.length}</h3>
+
+              <div style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fit,minmax(260px,1fr))",
+                gap: 10
+              }}>
+                {matches.map((item, index) => {
+                  const ext = item.original_filename.split(".").pop().toUpperCase();
+
+                  return (
+                    <article key={`${item.id}-${index}`} style={{
+                      border: "1px solid #24557c",
+                      borderRadius: 12,
+                      padding: 14,
+                      background: "#061b35"
+                    }}>
+                      <b>{item.title}</b>
+                      <p>{item.department} · Year {item.year} · Semester {item.semester}</p>
+                      <p>{item.excerpt}</p>
+                      <small>Format: {ext}</small>
+                      <br />
+                      <button type="button" style={actionStyle} onClick={() => addDocument(item)}>
+                        <Plus size={16} /> Add to viewer
+                      </button>
+                    </article>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <h2 style={{ marginTop: 25 }}>Open documents ({documents.length})</h2>
+
+          {documents.length > 0 && (
+            <div style={{
+              display: "flex",
+              gap: 8,
+              overflowX: "auto",
+              padding: 10
+            }}>
+              {documents.map(doc => (
+                <button
+                  key={doc.key}
+                  onClick={() => {
+                    setActiveId(doc.key);
+                    setMaximizedId(null);
+                  }}
+                  style={{
+                    ...actionStyle,
+                    background: activeId === doc.key ? "#087fc5" : "#09264b"
+                  }}
+                >
+                  {doc.title}
+                  <span onClick={e => {
+                    e.stopPropagation();
+                    removeDocument(doc.key);
+                  }}> × </span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {documents.length === 0 ? (
+            <p>No documents open. Add a search result to begin.</p>
+          ) : (
+            <div style={{
+              display: "grid",
+              gridTemplateColumns: maximizedId
+                ? "1fr"
+                : "repeat(auto-fit,minmax(min(100%,440px),1fr))",
+              gap: 12
+            }}>
+              {visibleDocs.map(doc => (
+                <section key={doc.key} style={{
+                  border: "1px solid #24557c",
+                  borderRadius: 12,
+                  overflow: "hidden",
+                  background: "#06152b"
+                }}>
+                  <div style={{
+                    padding: 12,
+                    display: "flex",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    background: "#09264b"
+                  }}>
+                    <b>{doc.title}</b>
+
+                    <div>
+                      <button style={actionStyle} onClick={() =>
+                        setMaximizedId(maximizedId === doc.key ? null : doc.key)
+                      }>
+                        {maximizedId === doc.key ? "Restore" : "Maximize"}
+                      </button>
+
+                      <button style={actionStyle} onClick={() => removeDocument(doc.key)}>
+                        Close
+                      </button>
+                    </div>
+                  </div>
+
+                  <DocumentPreview document={doc} />
+                </section>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
 
   function addDocument(result) {
     if (!result.pdfUrl) {
