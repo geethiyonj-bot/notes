@@ -425,12 +425,9 @@ export default function App() {
                     key={`${r.id}-${r.page}`}>
                     <div className="pdficon"><FileText /><small>{String(r.original_filename || "FILE").split(".").pop().toUpperCase()}</small></div>
                     <div className="resultbody">
-                      <div className="tags"><span>{r.department}</span><span>YEAR {r.year}</span>
-                        <span>SEM {r.semester}</span>{r.unit && <b>UNIT {r.unit}</b>}</div>
-                      <h4>{r.title}</h4>
-                      <div className="meta"><span><BookOpen />{r.subject}</span>
-                        <span><Layers3 />{r.resourceType}</span><span><FileText />Page {r.page}</span></div>
-                    </div>
+                     <div className="resultbody">
+  <h4>{r.title}</h4>
+</div>
                     <button
   className="open"
   onClick={() => {
