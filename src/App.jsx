@@ -419,36 +419,44 @@ export default function App() {
               <div className="results">
                 <div className="resulthead"><div><div className="eyebrow dark">SEARCH INTELLIGENCE</div>
                   <h3>{results.length} matching results</h3></div><span>For “{query}”</span></div>
-                {results.map((r, i) => (
-                  <motion.article className="result" initial={{ opacity: 0, y: 10 }}
-                    animate={{ opacity: 1, y: 0 }} transition={{ delay: i * 0.04 }}
-                    key={`${r.id}-${r.page}`}>
-                    <div className="pdficon"><FileText /><small>{String(r.original_filename || "FILE").split(".").pop().toUpperCase()}</small></div>
-                    <div className="resultbody">
-                     <div className="resultbody">
-  <h4>{r.title}</h4>
-</div>
-                    <button
-  className="open"
-  onClick={() => {
-    if (r.fileUrl) {
-      const isPdf = String(r.original_filename || "")
-        .toLowerCase()
-        .endsWith(".pdf");
+               
+{results.map((r, i) => (
+  <motion.article
+    className="result"
+    initial={{ opacity: 0, y: 10 }}
+    animate={{ opacity: 1, y: 0 }}
+    transition={{ delay: i * 0.04 }}
+    key={`${r.id}-${r.page}`}
+  >
+    <div className="resultbody">
+      <h4>{r.title}</h4>
+      <p>
+        {r.department} · Year {r.year} · Semester {r.semester}
+      </p>
+    </div>
 
-      const url = isPdf
-        ? `${r.fileUrl}#page=${r.page || 1}`
-        : r.fileUrl;
+    <button
+      className="open"
+      onClick={() => {
+        if (r.fileUrl) {
+          const isPdf = String(r.original_filename || "")
+            .toLowerCase()
+            .endsWith(".pdf");
 
-      window.open(url, "_blank", "noopener,noreferrer");
-    }
-  }}
-  disabled={!r.fileUrl}
->
-  Preview Document <ArrowUpRight size={15} />
-</button>
-                  </motion.article>
-                ))}
+          const url = isPdf
+            ? `${r.fileUrl}#page=${r.page || 1}`
+            : r.fileUrl;
+
+          window.open(url, "_blank", "noopener,noreferrer");
+        }
+      }}
+      disabled={!r.fileUrl}
+    >
+      Preview Document <ArrowUpRight size={15} />
+    </button>
+  </motion.article>
+))}
+
               </div>
             )}
             <AdSlot slot={import.meta.env.VITE_ADSENSE_SLOT_RESULTS} label="Sponsored learning resources" />
