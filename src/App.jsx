@@ -1770,13 +1770,10 @@ function MultiDocumentViewer({
                       background: "#061b35"
                     }}>
                       <b>{item.title}</b>
-                      <p>{item.department} · Year {item.year} · Semester {item.semester}</p>
-                      <p>{item.excerpt}</p>
-                      <small>Format: {ext}</small>
-                      <br />
-                      <button type="button" style={actionStyle} onClick={() => addDocument(item)}>
-                        <Plus size={16} /> Add to viewer
-                      </button>
+<p>{item.department} · Year {item.year} · Semester {item.semester}</p>
+<button type="button" style={actionStyle} onClick={() => addDocument(item)}>
+  <Plus size={16} /> Add to viewer
+</button>
                     </article>
                   );
                 })}
