@@ -66,7 +66,7 @@ export default async function handler(req, res) {
       return json(res, 400, { error: "Invalid resource type." });
     }
 
-    // Count every new search centrally in the database.
+    // Verify and consume search access.
     const { data: accessRows, error: accessError } = await db.rpc(
       "consume_search_access_v2",
       { p_user_id: userId }
@@ -97,7 +97,7 @@ export default async function handler(req, res) {
       });
     }
 
-    // Search only after access has been granted.
+    // Search document pages using the existing database index.
     const { data: results, error: searchError } = await db.rpc(
       "search_academic_pages",
       {
@@ -116,28 +116,62 @@ export default async function handler(req, res) {
       });
     }
 
-    const safeResults = await Promise.all(
-      (results || []).map(async (item) => {
-        const { data: signed, error: signedError } = await db.storage
-          .from(BUCKET)
-          .createSignedUrl(item.storage_path, SIGNED_URL_SECONDS, {
-            download: false
-          });
+    // Return each original resource once, keeping its first matching page.
+    const uniqueResults = [];
+    const seenResources = new Set();
 
-        if (signedError) {
-          console.error("Signed URL error:", signedError);
+    for (const item of results || []) {
+      const resourceKey = String(
+        item.resource_id ||
+        item.id ||
+        item.storage_path ||
+        item.original_filename ||
+        ""
+      );
+
+      if (resourceKey && seenResources.has(resourceKey)) continue;
+      if (resourceKey) seenResources.add(resourceKey);
+
+      uniqueResults.push(item);
+    }
+
+    const safeResults = await Promise.all(
+      uniqueResults.map(async (item) => {
+        const originalFilename =
+          item.original_filename ||
+          item.title ||
+          "Academic resource";
+
+        let fileUrl = null;
+
+        if (item.storage_path) {
+          const { data: signed, error: signedError } = await db.storage
+            .from(BUCKET)
+            .createSignedUrl(
+              item.storage_path,
+              SIGNED_URL_SECONDS,
+              { download: false }
+            );
+
+          if (signedError) {
+            console.error("Signed URL error:", signedError);
+          } else {
+            fileUrl = signed?.signedUrl || null;
+          }
         }
 
-        const fileUrl = signedError ? null : signed?.signedUrl || null;
+        const isPdf = originalFilename
+          .toLowerCase()
+          .endsWith(".pdf");
 
         return {
           ...item,
+          id: item.resource_id || item.id,
+          title: originalFilename,
+          original_filename: originalFilename,
+          page: item.page_number || item.page || 1,
           fileUrl,
-          pdfUrl: String(item.original_filename || "")
-            .toLowerCase()
-            .endsWith(".pdf")
-            ? fileUrl
-            : null
+          pdfUrl: isPdf ? fileUrl : null
         };
       })
     );
@@ -153,6 +187,7 @@ export default async function handler(req, res) {
     });
   } catch (error) {
     console.error("Search API error:", error);
+
     return json(res, 500, {
       error: "An unexpected error occurred during search."
     });
