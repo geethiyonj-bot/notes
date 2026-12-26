@@ -1443,7 +1443,7 @@ function DocumentPreview({ document }) {
     return (
       <iframe
         title={document.title}
-        src={`${content.data}#page=${document.page || 1}&toolbar=0&navpanes=0`}
+        src={`${content.data}#toolbar=0&navpanes=0`}
         style={{ width: "100%", height: "70vh", border: 0 }}
       />
     );
